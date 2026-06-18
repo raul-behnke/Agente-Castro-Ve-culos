@@ -1,0 +1,171 @@
+==========================================================================
+RUNBOOK DE DEPLOY + MIGRAÇÃO DE SERVIDOR — Castro (agente "Leonardo")
+  (1) MIGRAR VPS1 -> VPS2 (todos os arquivos via sync)   (2) habilitar /export
+==========================================================================
+ORIGEM  (antigo): VPS1 72.60.137.105   — /opt/leonardo-castro
+DESTINO (novo)  : VPS2 147.79.87.179 (root / R@ulcomec0c0)  — /opt/leonardo-castro
+Stack: Docker Compose (castro_app_prod + castro_postgres_prod)
+Domínio: leonardo-castro.appzoi.com.br  → nginx → 127.0.0.1:8001
+Banco: container castro_postgres_prod, db=castro_agent, user=castro
+
+PRINCÍPIOS DE SEGURANÇA (migração sem perda / sem downtime longo)
+- Estratégia: subir Castro no DESTINO em paralelo, validar, e só então cortar o DNS.
+  O servidor ANTIGO continua atendendo até o corte → rollback é trivial (reverter DNS).
+- Migrar DADOS do Postgres (dump/restore) na janela de corte para não perder conversas.
+- Backups em ambos os lados. Nada apagado no antigo até validação completa no novo.
+
+==========================================================================
+FASE 0 — PRÉ-CHECAGEM (no ANTIGO, 72.60.137.105)
+==========================================================================
+  cd /opt/leonardo-castro
+  docker ps --format '{{.Names}} {{.Ports}} {{.Status}}' | grep castro
+  cat deploy/.env.prod | grep -E "DATABASE_URL|GHL|WEBHOOK_SECRET|PIPELINE"
+  docker exec castro_postgres_prod psql -U castro -d castro_agent -c '\dt'
+  docker exec castro_postgres_prod psql -U castro -d castro_agent -c \
+    "SELECT count(*) FROM sessions"   # baseline p/ comparar no destino
+  # anotar: porta app (8001), nome volume pgdata, vhost nginx, registro DNS atual.
+
+==========================================================================
+FASE 1 — BACKUP (no ANTIGO)
+==========================================================================
+  ts=$(date +%s)
+  cp -r /opt/leonardo-castro /opt/leonardo-castro.bak.$ts
+  docker exec castro_postgres_prod pg_dump -U castro castro_agent > /opt/castro_agent.$ts.sql
+  echo "linhas sessions: $(docker exec castro_postgres_prod psql -U castro -d castro_agent -tAc 'SELECT count(*) FROM sessions')"
+
+==========================================================================
+FASE 2 — SYNC DE TODOS OS ARQUIVOS  (ANTIGO -> NOVO)
+==========================================================================
+  # do ANTIGO (72.60.137.105), enviar TUDO ao destino:
+  rsync -aHAX --numeric-ids --delete-after \
+    -e "ssh -o StrictHostKeyChecking=no" \
+    /opt/leonardo-castro/  root@147.79.87.179:/opt/leonardo-castro/
+  # enviar também o dump do banco:
+  scp /opt/castro_agent.$ts.sql root@147.79.87.179:/opt/leonardo-castro/
+  # OBS: rsync copia código/.env/compose/grafana/etc. O VOLUME do Postgres NÃO vai
+  # por rsync — os DADOS migram via dump/restore (Fase 4).
+
+==========================================================================
+FASE 3 — AJUSTES DE CONFLITO NO DESTINO (147.79.87.179)  ★ importante
+==========================================================================
+  # VPS2 já usa portas: 8002(autovip) 8123(adrian) 8323(rafael) 5432(backend-db-1) 5434.
+  # Conflitos a resolver no docker-compose.prod.yml do Castro:
+  #   - App Castro: porta host 8001 (livre no destino → OK). Confirmar com: ss -tlnp | grep 8001
+  #   - Postgres Castro: NÃO publicar 5432 no host (já ocupado). Manter o Postgres
+  #     apenas na rede interna do compose (sem "ports:" mapeado) — o app fala via
+  #     hostname do serviço. Se precisar host, usar 5435.
+  # Conferir DATABASE_URL aponta p/ o serviço interno (ex.: @postgres:5432/castro_agent).
+
+==========================================================================
+FASE 4 — SUBIR NO DESTINO + RESTAURAR DADOS
+==========================================================================
+  cd /opt/leonardo-castro
+  docker compose -f deploy/compose.prod.yml up -d --build postgres   # sobe só o banco
+  # restaurar dump no banco do destino:
+  cat castro_agent.$ts.sql | docker exec -i castro_postgres_prod psql -U castro -d castro_agent
+  docker exec castro_postgres_prod psql -U castro -d castro_agent -tAc 'SELECT count(*) FROM sessions'
+  #   -> DEVE bater com o baseline da Fase 0/1.
+  docker compose -f deploy/compose.prod.yml up -d --build            # sobe o app
+
+==========================================================================
+FASE 5 — ENDPOINT /export (drop-in)  [feito no DESTINO]
+==========================================================================
+  # copiar hub/agent_export_template.py -> src/zoi_agent/export_router.py
+  # registrar em src/zoi_agent/main.py:
+  #   from .export_router import router as export_router
+  #   app.include_router(export_router)
+  # deploy/.env.prod:
+  ZOI_EXPORT_SECRET=<openssl rand -hex 32>
+  EXPORT_TABLE=events          # Castro usa a tabela "events" (model Event)
+  EXPORT_DSN=postgresql://castro:castro@postgres:5432/castro_agent
+  # garantir psycopg[binary] na imagem. Rebuild:
+  docker compose -f deploy/compose.prod.yml up -d --build
+
+==========================================================================
+FASE 6 — CORTE (CUTOVER) antigo -> novo   ★ janela curta
+==========================================================================
+  Pré-corte: validar TODO o "RELATÓRIO DE VERIFICAÇÃO" abaixo no DESTINO,
+  testando via IP/host temporário antes de mexer no DNS.
+  1) (Opcional) repetir dump+restore final do banco para capturar conversas
+     ocorridas entre a Fase 4 e o corte (delta).
+  2) DNS: alterar A record leonardo-castro.appzoi.com.br
+        de 72.60.137.105  ->  147.79.87.179   (TTL baixo antes; aguardar propagar)
+  3) nginx no DESTINO: criar vhost leonardo-castro.appzoi.com.br -> 127.0.0.1:8001
+     + emitir TLS:  certbot --nginx -d leonardo-castro.appzoi.com.br
+  4) GHL: a URL do webhook é o mesmo domínio → após DNS, passa a bater no novo.
+     Conferir no painel GHL que o workflow aponta para o domínio (não p/ IP fixo).
+  5) ANTIGO: deixar rodando 24-48h como fallback. NÃO desligar ainda.
+
+==========================================================================
+FASE 7 — CONECTAR NO HUB
+==========================================================================
+  # hub/.env
+  CASTRO_URL=https://leonardo-castro.appzoi.com.br
+  CASTRO_SECRET=<mesmo ZOI_EXPORT_SECRET>
+  # registry.py: trocar "leonardo-castro" de PostgresAdapter para
+  #   SqliteExportAdapter(base_url=CASTRO_URL, secret=CASTRO_SECRET,
+  #     client="castro", agent="leonardo-castro", auth="hmac_since")
+  # remover CASTRO_PG_DSN. Rodar: python -m hub.collector.run --once
+
+==========================================================================
+FASE 8 — DESCOMISSIONAR O ANTIGO (após 24-48h estáveis)
+==========================================================================
+  [ ] Confirmar 0 tráfego novo no antigo (logs nginx/app sem hits recentes).
+  [ ] Conferir que conversas pós-corte estão SÓ no novo (sem split-brain).
+  [ ] Backup final do antigo (pasta + dump) arquivado.
+  [ ] docker compose down no antigo; remover vhost/cron; manter backup 30 dias.
+
+==========================================================================
+APONTAMENTOS antigo (72.60.137.105) -> novo (147.79.87.179)
+==========================================================================
+  | Item                 | Antigo                    | Novo                         |
+  |----------------------|---------------------------|------------------------------|
+  | Host                 | 72.60.137.105             | 147.79.87.179                |
+  | Código               | /opt/leonardo-castro      | /opt/leonardo-castro (rsync) |
+  | App porta host       | 127.0.0.1:8001            | 127.0.0.1:8001               |
+  | Postgres host port   | (interno/5432)            | interno (NÃO 5432; livre)    |
+  | Dados Postgres       | volume castro             | dump->restore (Fase 4)       |
+  | nginx vhost          | VPS1                      | recriar na VPS2 + TLS        |
+  | DNS A record         | -> 72.60.137.105          | -> 147.79.87.179             |
+  | GHL webhook          | domínio (inalterado)      | domínio (segue após DNS)     |
+  | Webhook secret       | WEBHOOK_SECRET (mantém)   | mesmo valor                  |
+  | Export secret        | (não existia)             | ZOI_EXPORT_SECRET (novo)     |
+
+==========================================================================
+RELATÓRIO DE VERIFICAÇÃO — Castro  (preencher e enviar ao time do Hub)
+==========================================================================
+MIGRAÇÃO / DADOS (★ sem perda)
+[ ] rsync concluído: árvore de /opt/leonardo-castro idêntica no destino
+    (conferir: diff de `find . -type f | sort` antigo x novo; ou checksum)
+[ ] count(sessions) no NOVO == baseline do ANTIGO  ★ crítico (sem perda)
+[ ] count(events) e count(llm_calls) migrados (se aplicável)
+[ ] Volume/portas sem conflito no destino (8001 livre; Postgres não em 5432)
+
+ATENDIMENTO (★ não pode quebrar)
+[ ] App no destino responde 127.0.0.1:8001/health = 200
+[ ] DNS propagado: leonardo-castro.appzoi.com.br resolve p/ 147.79.87.179
+[ ] TLS válido no destino (certbot ok)
+[ ] Teste real: 1 mensagem WhatsApp → Leonardo respondeu (via novo servidor)
+[ ] Handoff + agendamento funcionam no novo
+[ ] ANTIGO ainda de pé como fallback (não desligado)
+
+/EXPORT (novo)
+[ ] /export/events sem secret = 401
+[ ] /export/events com HMAC(ZOI_EXPORT_SECRET,"0") = 200, {"events","next_cursor"}
+[ ] Envelope: event_id, schema_version=1, client="castro",
+    agent="leonardo-castro", occurred_at, payload
+[ ] LLM_CALL com tokens + cost_brl + usd_brl_rate + pricing_version
+[ ] ZOI_EXPORT_SECRET ≠ WEBHOOK_SECRET
+
+HUB
+[ ] registry trocado p/ SqliteExportAdapter; CASTRO_PG_DSN removido
+[ ] Coletor ingeriu N eventos do Castro; cursor avança (idempotente)
+[ ] /api/financeiro/comercial/clientes do Hub mostram Castro com dados reais
+
+DESCOMISSIONAMENTO
+[ ] 24-48h estáveis no novo, 0 tráfego no antigo
+[ ] Backup final do antigo arquivado
+[ ] Antigo desligado (docker compose down) — somente após tudo acima
+
+Anexar: counts antes/depois (sessions/events/llm_calls), data/hora do corte DNS,
+nº de eventos ingeridos no Hub, custo total Castro, evidência de teste real.

@@ -1,0 +1,47 @@
+DADOS DO REPOSITORIO - PROJETO LEONARDO CASTRO
+==============================================
+
+ROTA WEBHOOK
+  https://leonardo-castro.appzoi.com.br/webhook/inbound?secret=3f9ab939a8233852fa0ce81e942fc843808bb12ac2c3aa607e83555e144b803d
+
+VPS
+  IP:      72.60.137.105  (VPS1)
+  acesso:  ssh root@72.60.137.105
+
+LOCALIZACAO DO REPO (na VPS)
+  Path:        /opt/leonardo-castro
+  Git dir:     /opt/leonardo-castro/.git
+  Remote:      https://github.com/raul-behnke/leonardo-castro.git
+
+CONTAINER / RUNTIME
+  Container:   castro_app_prod
+  Portas:      127.0.0.1:8001 -> 8000/tcp
+  Compose:     /opt/leonardo-castro/deploy/compose.prod.yml
+  Dockerfile:  /opt/leonardo-castro/deploy/Dockerfile
+
+NGINX
+  Vhost:       /etc/nginx/sites-available/leonardo-castro.appzoi.com.br.conf
+  proxy_pass:  http://127.0.0.1:8001
+  access_log:  /var/log/nginx/leonardo-castro.access.log
+  error_log:   /var/log/nginx/leonardo-castro.error.log
+
+STACK
+  Linguagem:   Python (pyproject.toml)
+  Estrutura:   src/ , tests/ , scripts/ , grafana/
+  Docs:        CLAUDE.md , PLAN.md , README.md
+  Deploy docs: deploy/README-deploy.md
+
+ESTRUTURA RAIZ /opt/leonardo-castro
+  .env.example
+  .git/
+  .gitignore
+  CLAUDE.md
+  PLAN.md
+  README.md
+  deploy/
+  docker-compose.yml
+  grafana/
+  pyproject.toml
+  scripts/
+  src/
+  tests/
